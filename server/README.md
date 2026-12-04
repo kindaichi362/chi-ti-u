@@ -38,3 +38,30 @@ Endpoint `GET /v1/secretary/finance` cung cấp các khoản sắp đến hạn 
 Từ bản 1.6.0, app tự kiểm tra `https://download.180-93-125-5.sslip.io/latest.json` khi mở và có nút **Kiểm tra bản mới** trong Cài đặt. Khi `versionCode` trên VPS lớn hơn bản đang cài, app tải APK qua HTTPS, so mã SHA-256 rồi mở trình cài đặt Android. Người dùng cần xác nhận cài đặt theo yêu cầu của Android; bản mới cài đè và giữ dữ liệu nếu cùng chữ ký. Bản 1.5.0 chưa có chức năng kiểm tra nên cần cài đè bản 1.6.0 một lần.
 
 Khi phát hành bản sau: tăng `versionCode`, giữ nguyên khóa ký, xây APK, đưa APK vào `/srv/chi-tieu-download/`, rồi cập nhật `latest.json` ở cùng thư mục bằng URL, mã SHA-256, `versionCode`, `versionName`. Tải APK lên trước, thay `latest.json` cuối cùng để app không thấy phiên bản khi tệp chưa sẵn sàng. File `server/latest.json` là metadata của bản đang phát hành.
+
+## Thư ký AI: số liệu đầy đủ + connector claude.ai (01/12/2026)
+
+Anh Huy đồng ý cho thư ký AI (skill `thu-ky-thanh-phat` trên claude.ai) xem **đầy đủ số tiền và từng giao dịch** để báo cáo và khuyên hằng ngày.
+
+- `GET /v1/secretary/finance/detail?months=3&days=60&limit=400` dùng cùng khoá `X-Secretary-Key`. Nó trả về:
+  - thu/chi theo tháng, theo danh mục và theo nhóm;
+  - ngân sách tháng này;
+  - số dư tài khoản, tổng tài sản;
+  - vay nợ, mục tiêu;
+  - khoản sắp đến hạn kèm tiền;
+  - giao dịch gần đây.
+  
+  Số tài khoản chỉ hiện 4 số cuối. Cách tính thu/chi giống app: chỉ tính giao dịch đã thanh toán; không tính chuyển khoản, điều chỉnh số dư và tiền gốc vay nợ. Hàm `extract_secretary_finance_detail`, test ở `test_secretary_finance_detail.py`.
+- `thu_ky_mcp.py`: máy chủ MCP chỉ đọc, chạy bằng service `thu-ky-mcp`.
+  - Dịch vụ nghe ở `127.0.0.1:8770`. Caddy đưa ra ngoài qua `https://thuky.180-93-125-5.sslip.io/mcp/<bí mật>`. Chuỗi bí mật nằm ở `/etc/thu-ky-mcp/path.secret` (root 0600); sai đường thì trả 404.
+  - Có 2 công cụ:
+    - `chi_tieu`: gọi API chi tiết ở trên.
+    - `viec_rieng`: gọi `http://127.0.0.1:8767/v1/secretary/tasks` của DailyFlow, rồi chia việc thành quá hạn / hôm nay / 7 ngày tới.
+  - Khoá do systemd `LoadCredential` cấp. Service không đọc được dữ liệu sao lưu, cũng không đọc được mã ghi sao lưu. Test ở `test_thu_ky_mcp.py`.
+  - Đưa lên VPS: `deploy_thu_ky.sh`. Script tự sao lưu vào `/opt/tpm-backup/thu-ky-*` và tự hoàn tác nếu lỗi.
+- Gắn vào claude.ai: Settings → Connectors → Add custom connector, dán URL có chuỗi bí mật. Lấy URL bằng lệnh PowerShell trên máy anh Huy:
+  `ssh root@180.93.125.5 "echo https://thuky.180-93-125-5.sslip.io/mcp/`$(cat /etc/thu-ky-mcp/path.secret)" | Set-Clipboard`
+- Đổi chuỗi bí mật (khi lộ URL), rồi dán URL mới vào claude.ai:
+  `openssl rand -hex 32 > /etc/thu-ky-mcp/path.secret && systemctl restart thu-ky-mcp`
+- Tắt hẳn connector:
+  `systemctl disable --now thu-ky-mcp`
