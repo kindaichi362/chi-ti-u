@@ -1,9 +1,10 @@
-"""Connector MCP chỉ đọc cho thư ký AI của anh Huy (claude.ai custom connector).
+"""Connector MCP cho thư ký AI của anh Huy (claude.ai và ChatGPT custom connector).
 
 - Nghe 127.0.0.1:8770, Caddy cấp HTTPS ở thuky.180-93-125-5.sslip.io.
 - Đường dẫn bí mật: /mcp/<chuỗi trong credential "path">. Sai đường -> 404.
 - Không đọc thẳng dữ liệu: gọi API thư ký của Chi tiêu (8766) và DailyFlow (8767) qua loopback
-  bằng khoá thư ký do systemd LoadCredential cấp. Không có công cụ ghi.
+  bằng khoá thư ký do systemd LoadCredential cấp. Ghi duy nhất: them_viec bỏ việc mới vào hộp thư
+  DailyFlow, điện thoại tự lấy về; không sửa hay xoá được gì.
 - Chỉ dùng thư viện chuẩn Python 3. MCP Streamable HTTP, trả JSON (không SSE).
 """
 
@@ -27,14 +28,16 @@ PORT = int(os.environ.get("THU_KY_MCP_PORT", "8770"))
 CRED_DIR = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/run/credentials/thu-ky-mcp.service"))
 FINANCE_URL = os.environ.get("THU_KY_FINANCE_URL", "http://127.0.0.1:8766/v1/secretary/finance/detail")
 TASKS_URL = os.environ.get("THU_KY_TASKS_URL", "http://127.0.0.1:8767/v1/secretary/tasks")
+INBOX_URL = os.environ.get("THU_KY_INBOX_URL", "http://127.0.0.1:8767/v1/secretary/inbox")
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-ALLOWED_ORIGINS = ("https://claude.ai", "https://claude.com")
+ALLOWED_ORIGINS = ("https://claude.ai", "https://claude.com", "https://chatgpt.com", "https://chat.openai.com")
 MAX_BODY = 1024 * 1024
 
-SERVER_INFO = {"name": "thu-ky-thanh-phat", "title": "Thư ký Thành Phát: chi tiêu và việc riêng", "version": "1.0.0"}
+SERVER_INFO = {"name": "thu-ky-thanh-phat", "title": "Thư ký Thành Phát: chi tiêu và việc riêng", "version": "1.1.0"}
 INSTRUCTIONS = (
     "Dữ liệu riêng của anh Huy, chỉ đọc. chi_tieu: số liệu app Chi tiêu Thành Phát (VND, sao lưu mỗi đêm từ điện thoại; "
     "xem backup_at để biết độ mới). viec_rieng: việc và lịch riêng chưa xong từ app nhắc việc DailyFlow. "
+    "them_viec: giao việc mới vào DailyFlow (điện thoại tự lấy về trong khoảng 15 phút). "
     "Dùng để báo cáo hằng ngày và đưa lời khuyên chi tiêu, sắp xếp việc. Không bịa số; thiếu dữ liệu thì nói thiếu."
 )
 
@@ -73,6 +76,28 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Việc riêng (DailyFlow)", "readOnlyHint": True, "destructiveHint": False,
                         "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "them_viec",
+        "title": "Giao việc vào DailyFlow",
+        "description": (
+            "Thêm một việc mới vào app nhắc việc DailyFlow trên điện thoại anh Huy. Việc vào thẳng danh sách, có nhắc giờ như việc anh tự nhập. "
+            "Điện thoại lấy việc về khi mở app hoặc trong khoảng 15 phút. Mỗi lần gọi thêm một việc; gọi lặp lại sẽ tạo việc trùng. "
+            "Chỉ thêm, không sửa hay xoá được việc cũ. Ngày theo giờ Việt Nam."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tieu_de": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Tên việc, ngắn gọn."},
+                "ngay": {"type": "string", "description": "Ngày làm, dạng YYYY-MM-DD. Bỏ trống nếu không có ngày."},
+                "gio": {"type": "string", "description": "Giờ bắt đầu HH:mm (24 giờ). Cần có ngày. Bỏ trống nếu cả ngày."},
+                "ghi_chu": {"type": "string", "maxLength": 1000, "description": "Ghi chú thêm (không bắt buộc)."},
+            },
+            "required": ["tieu_de"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Giao việc vào DailyFlow", "readOnlyHint": False, "destructiveHint": False,
+                        "idempotentHint": False, "openWorldHint": False},
     },
 ]
 
@@ -160,7 +185,39 @@ def tool_viec_rieng(_args):
     return group_tasks(fetch_json(TASKS_URL, "dailyflow"))
 
 
-HANDLERS = {"chi_tieu": tool_chi_tieu, "viec_rieng": tool_viec_rieng}
+def post_json(url, key_name, payload):
+    key = read_cred(key_name)
+    if not key:
+        raise RuntimeError(f"Thiếu khoá {key_name} trên máy chủ")
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers={
+        "X-Secretary-Key": key, "Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("detail", "")
+        except Exception:
+            pass
+        if e.code == 400:
+            raise RuntimeError(f"Việc không hợp lệ: {detail or 'kiểm tra tên, ngày (YYYY-MM-DD), giờ (HH:mm)'}") from None
+        if e.code == 429:
+            raise RuntimeError("Hộp thư việc đã đầy (200 việc chưa về máy). Mở app DailyFlow để lấy việc về rồi thử lại.") from None
+        raise RuntimeError(f"Nguồn dữ liệu trả lỗi HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RuntimeError("Không kết nối được nguồn dữ liệu trên máy chủ") from None
+
+
+def tool_them_viec(args):
+    task = {k: str(args.get(k) or "").strip() for k in ("tieu_de", "ngay", "gio", "ghi_chu")}
+    out = post_json(INBOX_URL, "dailyflow", {"title": task["tieu_de"], "date": task["ngay"],
+                                             "startTime": task["gio"], "note": task["ghi_chu"]})
+    return {"da_giao": True, "ma": out.get("id"), "viec_cho_ve_may": out.get("pending"),
+            "ghi_chu": "Việc sẽ hiện trong DailyFlow khi anh mở app hoặc trong khoảng 15 phút."}
+
+
+HANDLERS = {"chi_tieu": tool_chi_tieu, "viec_rieng": tool_viec_rieng, "them_viec": tool_them_viec}
 
 
 def rpc_result(mid, result):

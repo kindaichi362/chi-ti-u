@@ -23,11 +23,28 @@ import thu_ky_mcp  # noqa: E402
 
 SECRET = "a" * 48
 SEEN = []
+POSTED = []
 
 
 class FakeUpstream(BaseHTTPRequestHandler):
     def log_message(self, *a):
         return
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+        POSTED.append((self.path, self.headers.get("X-Secretary-Key"), body))
+        if self.headers.get("X-Secretary-Key") != "df-key":
+            code, out = 401, {"error": "unauthorized"}
+        elif not body.get("title"):
+            code, out = 400, {"error": "invalid_task", "detail": "title is required"}
+        else:
+            code, out = 201, {"id": "abc123", "pending": 1}
+        raw = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_GET(self):
         SEEN.append((self.path, self.headers.get("X-Secretary-Key")))
@@ -66,7 +83,8 @@ class McpTest(unittest.TestCase):
         cls.up = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
         threading.Thread(target=cls.up.serve_forever, daemon=True).start()
         up = f"http://127.0.0.1:{cls.up.server_address[1]}"
-        cls.old = (thu_ky_mcp.CRED_DIR, thu_ky_mcp.FINANCE_URL, thu_ky_mcp.TASKS_URL)
+        cls.old = (thu_ky_mcp.CRED_DIR, thu_ky_mcp.FINANCE_URL, thu_ky_mcp.TASKS_URL, thu_ky_mcp.INBOX_URL)
+        thu_ky_mcp.INBOX_URL = up + "/inbox"
         thu_ky_mcp.CRED_DIR = cls.tmp
         thu_ky_mcp.FINANCE_URL = up + "/fin"
         thu_ky_mcp.TASKS_URL = up + "/tasks"
@@ -79,7 +97,7 @@ class McpTest(unittest.TestCase):
         for s in (cls.httpd, cls.up):
             s.shutdown()
             s.server_close()
-        thu_ky_mcp.CRED_DIR, thu_ky_mcp.FINANCE_URL, thu_ky_mcp.TASKS_URL = cls.old
+        thu_ky_mcp.CRED_DIR, thu_ky_mcp.FINANCE_URL, thu_ky_mcp.TASKS_URL, thu_ky_mcp.INBOX_URL = cls.old
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def req(self, path, body=None, method="POST", headers=None):
@@ -120,11 +138,31 @@ class McpTest(unittest.TestCase):
         code, out = self.req(f"/mcp/{SECRET}", {"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertEqual(code, 202)
 
-    def test_tools_list_read_only(self):
+    def test_tools_list_only_them_viec_writes(self):
         code, out = self.rpc("tools/list")
-        names = [t["name"] for t in out["result"]["tools"]]
-        self.assertEqual(names, ["chi_tieu", "viec_rieng"])
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in out["result"]["tools"]))
+        tools = {t["name"]: t for t in out["result"]["tools"]}
+        self.assertEqual(list(tools), ["chi_tieu", "viec_rieng", "them_viec"])
+        self.assertTrue(tools["chi_tieu"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["viec_rieng"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["them_viec"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["them_viec"]["annotations"]["destructiveHint"])
+
+    def test_them_viec_posts_to_inbox_with_dailyflow_key(self):
+        POSTED.clear()
+        res, data = self.call("them_viec", {"tieu_de": " Gọi anh Nam ", "ngay": "2026-12-05", "gio": "09:00", "ghi_chu": "hỏi giá"})
+        self.assertFalse(res["isError"])
+        self.assertTrue(data["da_giao"])
+        path, key, body = POSTED[-1]
+        self.assertEqual((path, key), ("/inbox", "df-key"))
+        self.assertEqual(body, {"title": "Gọi anh Nam", "date": "2026-12-05", "startTime": "09:00", "note": "hỏi giá"})
+
+    def test_them_viec_invalid_is_tool_error(self):
+        res, text = self.call("them_viec", {"tieu_de": ""})
+        self.assertTrue(res["isError"])
+        self.assertIn("title is required", text)
+
+    def test_chatgpt_origin_allowed(self):
+        self.assertEqual(self.req(f"/mcp/{SECRET}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Origin": "https://chatgpt.com"})[0], 200)
 
     def test_chi_tieu_passes_key_and_clamped_params(self):
         SEEN.clear()
